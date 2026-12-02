@@ -70,6 +70,7 @@
 #include <math.h>
 
 #include "gwlib/gwlib.h"
+#include "gwlib/gw-regex.h"
 #include "gw/msg.h"
 #include "gw/shared.h"
 #include "gw/bb.h"
@@ -80,6 +81,7 @@
 #include "gw/heartbeat.h"
 #include "gw/meta_data.h"
 #include "gw/bb_store.h"
+#include "gw/load.h"
 
 /* Undefine conflicting macros before including sb-config.h */
 #undef PACKAGE
@@ -117,6 +119,16 @@ static Octstr *smpp_logins;
 static Counter *boxid;
 static int restart = 0;
 static List *all_boxes;
+
+/* Optional per-account limits from the smpp-login groups, keyed by system-id. */
+typedef struct {
+	regex_t *sender_re;     /* source address must match; NULL = any */
+	long max_binds;         /* simultaneous sessions; -1 = unlimited */
+	long submit_throughput; /* submit_sm per second; 0 = unlimited */
+	Load *load;             /* 1s window for the throughput gate */
+} AccountPolicy;
+
+static Dict *account_policy = NULL;
 static Dict *list_dict;
 static Counter *catenated_sms_counter;
 static long sms_max_length = MAX_SMS_OCTETS;
@@ -289,6 +301,7 @@ int check_login(Boxc *boxc, Octstr *system_id, Octstr *password, Octstr *system_
 	int success;
 	Boxc *thisbox;
 	Octstr *this_id;
+	AccountPolicy *pol;
 	FILE *fp;
 	char systemid[255], passw[255], systemtype[255], allowed_ips[1024];
 	Octstr *allowed_ips_str;
@@ -343,6 +356,27 @@ valid_login:
 	 */
 	this_id = systemidisboxcid ? system_id : system_type;
 
+	pol = account_policy != NULL ? dict_get(account_policy, system_id) : NULL;
+	if (pol != NULL && pol->max_binds >= 0) {
+		/* Refuse beyond the ceiling instead of evicting. Returning 0 yields
+		 * 0x0D (ESME_RBINDFAIL), as the invalid-login path already does. */
+		long live = 0;
+		for (box = 0; box < gwlist_len(all_boxes); box++) {
+			thisbox = (Boxc *)gwlist_get(all_boxes, box);
+			if (thisbox->boxc_id != NULL &&
+			    octstr_compare(this_id, thisbox->boxc_id) == 0 &&
+			    (thisbox->login_type == SMPP_LOGIN_TRANSCEIVER || (thisbox->login_type == login_type)))
+				live++;
+		}
+		if (live >= pol->max_binds) {
+			info(0, "opensmppbox[%s]: bind refused, max-binds %ld reached.",
+				octstr_get_cstr(this_id), pol->max_binds);
+			return 0;
+		}
+		return 1;
+	}
+
+	/* No ceiling configured: keep the existing one-live-session-per-type rule. */
 	for (box = 0; box < gwlist_len(all_boxes); box++) {
 		thisbox = (Boxc *)gwlist_get(all_boxes, box);
 		if (thisbox->boxc_id != NULL &&
@@ -1673,7 +1707,29 @@ static void handle_pdu(Connection *conn, Boxc *box, SMPP_PDU *pdu) {
 			resp->u.generic_nack.command_status = SMPP_ESME_RUNKNOWNERR;
 		}
 		else {
-			Octstr *smsc_id = boxc_route_msg_to_smsc(box, msg);
+			AccountPolicy *pol = account_policy != NULL ?
+				dict_get(account_policy, box->sms_service) : NULL;
+			Octstr *smsc_id;
+			/* Per-account gates; no-ops unless the account configured them. */
+			if (pol != NULL && pol->sender_re != NULL &&
+			    gw_regex_match_pre(pol->sender_re, msg->sms.sender) == 0) {
+				info(0, "opensmppbox[%s]: submit_sm source <%s> refused by sender-regex.",
+					octstr_get_cstr(box->boxc_id), octstr_get_cstr(msg->sms.sender));
+				resp = smpp_pdu_create(submit_sm_resp, pdu->u.submit_sm.sequence_number);
+				resp->u.submit_sm_resp.command_status = SMPP_ESME_RINVSRCADR;
+				msg_destroy(msg);
+				break;
+			}
+			if (pol != NULL && pol->load != NULL) {
+				if (load_get(pol->load, 0) >= (double) pol->submit_throughput) {
+					resp = smpp_pdu_create(submit_sm_resp, pdu->u.submit_sm.sequence_number);
+					resp->u.submit_sm_resp.command_status = SMPP_ESME_RTHROTTLED;
+					msg_destroy(msg);
+					break;
+				}
+				load_increase(pol->load);
+			}
+			smsc_id = boxc_route_msg_to_smsc(box, msg);
 			check_multipart(box, msg, &msg_to_send, &msg2, &parts_list);
 			msg->sms.smsc_id = smsc_id ? octstr_duplicate(smsc_id) : NULL;
 			msg->sms.boxc_id = octstr_duplicate(box->boxc_id);
@@ -2446,6 +2502,72 @@ static void destroy_smsc_routes(void)
     smsc_by_sender_smsbox_id = NULL;
 }
 
+static void account_policy_destroy_item(void *x)
+{
+	AccountPolicy *p = x;
+
+	if (p == NULL)
+		return;
+	if (p->sender_re != NULL)
+		gw_regex_destroy(p->sender_re);
+	if (p->load != NULL)
+		load_destroy(p->load);
+	gw_free(p);
+}
+
+/* Load the optional smpp-login groups into account_policy, keyed by system-id. */
+static void init_account_policy(Cfg *cfg)
+{
+	List *groups;
+	CfgGroup *grp;
+	Octstr *system_id, *regex;
+	AccountPolicy *p;
+
+	account_policy = dict_create(32, account_policy_destroy_item);
+	groups = cfg_get_multi_group(cfg, octstr_imm("smpp-login"));
+	if (groups == NULL)
+		return;
+
+	while ((grp = gwlist_extract_first(groups)) != NULL) {
+		system_id = cfg_get(grp, octstr_imm("system-id"));
+		if (system_id == NULL) {
+			error(0, "smpp-login group without system-id, ignored.");
+			continue;
+		}
+		p = gw_malloc(sizeof(*p));
+		p->sender_re = NULL;
+		p->max_binds = -1;
+		p->submit_throughput = 0;
+		p->load = NULL;
+
+		regex = cfg_get(grp, octstr_imm("sender-regex"));
+		if (regex != NULL) {
+			p->sender_re = gw_regex_comp(regex, REG_EXTENDED | REG_NOSUB);
+			if (p->sender_re == NULL)
+				panic(0, "opensmppbox: invalid sender-regex for system-id <%s>.",
+					octstr_get_cstr(system_id));
+			octstr_destroy(regex);
+		}
+		if (cfg_get_integer(&p->max_binds, grp, octstr_imm("max-binds")) == -1)
+			p->max_binds = -1;
+		if (cfg_get_integer(&p->submit_throughput, grp,
+				octstr_imm("submit-throughput")) == -1)
+			p->submit_throughput = 0;
+		if (p->submit_throughput > 0) {
+			p->load = load_create();
+			load_add_interval(p->load, 1);
+		}
+
+		if (dict_put_once(account_policy, system_id, p) == 0) {
+			error(0, "opensmppbox: duplicate smpp-login for system-id <%s>, ignored.",
+				octstr_get_cstr(system_id));
+			account_policy_destroy_item(p);
+		}
+		octstr_destroy(system_id);
+	}
+	gwlist_destroy(groups, NULL);
+}
+
 static void init_smppbox(Cfg *cfg)
 {
 	CfgGroup *grp;
@@ -2583,6 +2705,7 @@ static void init_smppbox(Cfg *cfg)
 	}
 
 	init_smsc_routes(cfg);
+	init_account_policy(cfg);
 
 	catenated_sms_counter = counter_create();
         boxid = counter_create();

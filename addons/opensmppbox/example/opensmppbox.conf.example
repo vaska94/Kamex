@@ -19,6 +19,17 @@ route-to-smsc = my-default-smsc
 # see sample smpplogins.txt
 smpp-logins = "/home/opensmppbox/etc/smpplogins.txt"
 
+# Optional per-account limits: one group per account, matched by system-id.
+# Every field is optional, and an account with no group is unrestricted.
+#group = smpp-login
+#system-id = abcd
+# source address each submit_sm must match (POSIX extended regex)
+#sender-regex = ^(ACME|2[0-9]{4})$
+# simultaneous binds; a bind beyond this is refused with ESME_RBINDFAIL
+#max-binds = 2
+# submit_sm per second; beyond this is refused with ESME_RTHROTTLED
+#submit-throughput = 20
+
 # the following is just standard dlr configuration
 
 group = mysql-connection
