@@ -2,6 +2,30 @@
 
 All notable changes to Kamex (formerly Kannel) will be documented in this file.
 
+## [1.9.9] - 2026-12-03
+
+### Added
+- **Per-account limits in opensmppbox** (#6, #8). An optional
+  `group = smpp-login`, matched to a login by `system-id`, can set
+  `sender-regex` (the `source_addr` of each submit_sm and data_sm must match,
+  else `ESME_RINVSRCADR`), `max-binds` (simultaneous sessions of any bind type;
+  a bind beyond it is refused with `ESME_RBINDFAIL` instead of displacing a
+  session) and `submit-throughput` (submissions per second across the
+  account's sessions, else `ESME_RTHROTTLED`). Every field is optional, and a
+  box with no such group behaves exactly as before. Contributed by
+  @44r0nMeta; review fixes cover a crash on an empty source address, data_sm
+  bypassing the checks, a throttle that let bursts through, and binds counted
+  against the wrong account.
+
+### Fixed
+- **opensmppbox: one account's bind disconnected another account's session.**
+  With `use-systemid-as-smsboxid` off (the default), the duplicate-bind check
+  matched on `system_type`, which many accounts share (typically "SMPP"), so a
+  customer binding as transmitter tore down another customer's transmitter
+  or transceiver session. 1.8.11 fixed this only for
+  `use-systemid-as-smsboxid = true`. A bind now displaces only the same
+  account's earlier session, in both modes.
+
 ## [1.9.8] - 2026-10-18
 
 ### Fixed
