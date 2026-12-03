@@ -936,23 +936,31 @@ submit-throughput = 20
       <itemizedlist>
         <listitem><para>
           <literal>sender-regex</literal> - a POSIX extended regular expression
-          the <literal>source_addr</literal> of each submit_sm must match. A
-          message whose source does not match is rejected with
-          <literal>ESME_RINVSRCADR</literal>.
+          the <literal>source_addr</literal> of each submit_sm and data_sm must
+          match. A message whose source does not match, including one with an
+          empty source, is rejected with <literal>ESME_RINVSRCADR</literal>.
         </para></listitem>
         <listitem><para>
           <literal>max-binds</literal> - the number of simultaneous sessions the
-          account may hold. A bind beyond the ceiling is refused with
+          account may hold, counting transmitter, receiver and transceiver
+          binds alike. A bind beyond the ceiling is refused with
           <literal>ESME_RBINDFAIL</literal> rather than displacing an existing
           session. Without this field the default one-session-per-type
           behaviour is unchanged.
         </para></listitem>
         <listitem><para>
-          <literal>submit-throughput</literal> - the maximum submit_sm per second
-          for the account. Submissions beyond the rate are rejected with
+          <literal>submit-throughput</literal> - the maximum submit_sm and
+          data_sm per second for the account, across all its sessions.
+          Submissions beyond the rate within the same second are rejected with
           <literal>ESME_RTHROTTLED</literal>.
         </para></listitem>
       </itemizedlist>
+
+      <para>
+        <literal>max-binds</literal> and <literal>submit-throughput</literal>
+        must be whole numbers of at least 1, and an invalid value or
+        <literal>sender-regex</literal> stops the box at startup.
+      </para>
     </sect2>
 		<sect2>
 			<title>Routing of outbound messages</title>

@@ -81,7 +81,6 @@
 #include "gw/heartbeat.h"
 #include "gw/meta_data.h"
 #include "gw/bb_store.h"
-#include "gw/load.h"
 
 /* Undefine conflicting macros before including sb-config.h */
 #undef PACKAGE
@@ -124,8 +123,10 @@ static List *all_boxes;
 typedef struct {
 	regex_t *sender_re;     /* source address must match; NULL = any */
 	long max_binds;         /* simultaneous sessions; -1 = unlimited */
-	long submit_throughput; /* submit_sm per second; 0 = unlimited */
-	Load *load;             /* 1s window for the throughput gate */
+	long submit_throughput; /* submissions per second; 0 = unlimited */
+	Mutex *lock;            /* guards the bind count and the rate window */
+	time_t window;          /* second the rate counter belongs to */
+	long window_count;      /* submissions accepted in that second */
 } AccountPolicy;
 
 static Dict *account_policy = NULL;
@@ -295,6 +296,65 @@ static int authenticate(const char *acl, const char *login, const char *passwd)
 
 #endif /* HAVE_PAM */
 
+/*
+ * Label the session with its account. The value is left alone when it is
+ * already right (check_login() may have set it while reserving a max-binds
+ * slot), so a concurrent max-binds count never reads a freed string.
+ */
+static void boxc_set_sms_service(Boxc *box, Octstr *system_id)
+{
+	if (box->sms_service != NULL && octstr_compare(box->sms_service, system_id) == 0)
+		return;
+	octstr_destroy(box->sms_service);
+	box->sms_service = octstr_duplicate(system_id);
+}
+
+/*
+ * Apply the account's per-message gates to a submit_sm or data_sm. Returns
+ * SMPP_ESME_ROK to accept, or the command_status to reject with. A no-op
+ * unless the account configured the limits.
+ */
+static long account_policy_check_submit(Boxc *box, Msg *msg)
+{
+	AccountPolicy *pol;
+	time_t now;
+	int over;
+
+	if (account_policy == NULL || box->sms_service == NULL ||
+	    (pol = dict_get(account_policy, box->sms_service)) == NULL)
+		return SMPP_ESME_ROK;
+
+	/* An empty source_addr unpacks to NULL; regexec() must not see NULL. */
+	if (pol->sender_re != NULL &&
+	    gw_regex_match_pre(pol->sender_re,
+	        msg->sms.sender != NULL ? msg->sms.sender : octstr_imm("")) == 0) {
+		info(0, "opensmppbox[%s]: source <%s> refused by sender-regex.",
+			octstr_get_cstr(box->sms_service),
+			msg->sms.sender != NULL ? octstr_get_cstr(msg->sms.sender) : "");
+		return SMPP_ESME_RINVSRCADR;
+	}
+
+	if (pol->submit_throughput > 0) {
+		/* Fixed one-second window: at most submit_throughput per second. */
+		now = time(NULL);
+		mutex_lock(pol->lock);
+		if (now != pol->window) {
+			pol->window = now;
+			pol->window_count = 0;
+		}
+		over = pol->window_count >= pol->submit_throughput;
+		if (!over)
+			pol->window_count++;
+		mutex_unlock(pol->lock);
+		if (over) {
+			debug("opensmppbox", 0, "opensmppbox[%s]: throttled, submit-throughput %ld/s reached.",
+				octstr_get_cstr(box->sms_service), pol->submit_throughput);
+			return SMPP_ESME_RTHROTTLED;
+		}
+	}
+	return SMPP_ESME_ROK;
+}
+
 /* check if login exists in database */
 int check_login(Boxc *boxc, Octstr *system_id, Octstr *password, Octstr *system_type, smpp_login login_type) {
 	int box;
@@ -357,22 +417,34 @@ valid_login:
 	this_id = systemidisboxcid ? system_id : system_type;
 
 	pol = account_policy != NULL ? dict_get(account_policy, system_id) : NULL;
-	if (pol != NULL && pol->max_binds >= 0) {
-		/* Refuse beyond the ceiling instead of evicting. Returning 0 yields
-		 * 0x0D (ESME_RBINDFAIL), as the invalid-login path already does. */
+	if (pol != NULL && pol->max_binds > 0) {
+		/*
+		 * Refuse beyond the ceiling instead of evicting. Returning 0 yields
+		 * 0x0D (ESME_RBINDFAIL), as the invalid-login path already does.
+		 *
+		 * Sessions are counted by the account's system-id (sms_service), not
+		 * by boxc_id: by default boxc_id is the system_type, which several
+		 * accounts commonly share. Every bind type counts. The slot is taken
+		 * under the lock, so concurrent binds cannot both slip under it.
+		 */
 		long live = 0;
+		mutex_lock(pol->lock);
 		for (box = 0; box < gwlist_len(all_boxes); box++) {
 			thisbox = (Boxc *)gwlist_get(all_boxes, box);
-			if (thisbox->boxc_id != NULL &&
-			    octstr_compare(this_id, thisbox->boxc_id) == 0 &&
-			    (thisbox->login_type == SMPP_LOGIN_TRANSCEIVER || (thisbox->login_type == login_type)))
+			if (thisbox != boxc && thisbox->alive &&
+			    thisbox->sms_service != NULL &&
+			    octstr_compare(system_id, thisbox->sms_service) == 0)
 				live++;
 		}
 		if (live >= pol->max_binds) {
+			mutex_unlock(pol->lock);
 			info(0, "opensmppbox[%s]: bind refused, max-binds %ld reached.",
-				octstr_get_cstr(this_id), pol->max_binds);
+				octstr_get_cstr(system_id), pol->max_binds);
 			return 0;
 		}
+		octstr_destroy(boxc->sms_service);
+		boxc->sms_service = octstr_duplicate(system_id);
+		mutex_unlock(pol->lock);
 		return 1;
 	}
 
@@ -1601,7 +1673,7 @@ static void handle_pdu(Connection *conn, Boxc *box, SMPP_PDU *pdu) {
 			box->version = pdu->u.bind_transmitter.interface_version;
 			box->login_type = SMPP_LOGIN_TRANSMITTER;
 			box->boxc_id = systemidisboxcid ? octstr_duplicate(pdu->u.bind_transmitter.system_id) : octstr_duplicate(system_type);
-			box->sms_service = octstr_duplicate(pdu->u.bind_transmitter.system_id);
+			boxc_set_sms_service(box, pdu->u.bind_transmitter.system_id);
 			identify_to_bearerbox(box);
 			resp = smpp_pdu_create(bind_transmitter_resp, pdu->u.bind_transmitter.sequence_number);
 			resp->u.bind_transmitter_resp.system_id = octstr_duplicate(our_system_id);
@@ -1618,7 +1690,7 @@ static void handle_pdu(Connection *conn, Boxc *box, SMPP_PDU *pdu) {
 			box->version = pdu->u.bind_receiver.interface_version;
 			box->login_type = SMPP_LOGIN_RECEIVER;
 			box->boxc_id = systemidisboxcid ? octstr_duplicate(pdu->u.bind_transmitter.system_id) : octstr_duplicate(system_type);
-			box->sms_service = octstr_duplicate(pdu->u.bind_receiver.system_id);
+			boxc_set_sms_service(box, pdu->u.bind_receiver.system_id);
 			identify_to_bearerbox(box);
 			resp = smpp_pdu_create(bind_receiver_resp, pdu->u.bind_receiver.sequence_number);
 			resp->u.bind_receiver_resp.system_id = octstr_duplicate(our_system_id);
@@ -1635,7 +1707,7 @@ static void handle_pdu(Connection *conn, Boxc *box, SMPP_PDU *pdu) {
 			box->version = pdu->u.bind_transceiver.interface_version;
 			box->login_type = SMPP_LOGIN_TRANSCEIVER;
 			box->boxc_id = systemidisboxcid ? octstr_duplicate(pdu->u.bind_transmitter.system_id) : octstr_duplicate(system_type);
-			box->sms_service = octstr_duplicate(pdu->u.bind_transceiver.system_id);
+			boxc_set_sms_service(box, pdu->u.bind_transceiver.system_id);
 			identify_to_bearerbox(box);
 			resp = smpp_pdu_create(bind_transceiver_resp, pdu->u.bind_transceiver.sequence_number);
 			resp->u.bind_transceiver_resp.system_id = octstr_duplicate(our_system_id);
@@ -1662,7 +1734,15 @@ static void handle_pdu(Connection *conn, Boxc *box, SMPP_PDU *pdu) {
 			resp->u.generic_nack.command_status = SMPP_ESME_RUNKNOWNERR;
 		}
 		else {
-			Octstr *smsc_id = boxc_route_msg_to_smsc(box, msg);
+			Octstr *smsc_id;
+			long status = account_policy_check_submit(box, msg);
+			if (status != SMPP_ESME_ROK) {
+				resp = smpp_pdu_create(data_sm_resp, pdu->u.data_sm.sequence_number);
+				resp->u.data_sm_resp.command_status = status;
+				msg_destroy(msg);
+				break;
+			}
+			smsc_id = boxc_route_msg_to_smsc(box, msg);
 			check_multipart(box, msg, &msg_to_send, &msg2, &parts_list);
 			msg->sms.smsc_id = smsc_id ? octstr_duplicate(smsc_id) : NULL;
 			msg->sms.boxc_id = octstr_duplicate(box->boxc_id);
@@ -1707,27 +1787,13 @@ static void handle_pdu(Connection *conn, Boxc *box, SMPP_PDU *pdu) {
 			resp->u.generic_nack.command_status = SMPP_ESME_RUNKNOWNERR;
 		}
 		else {
-			AccountPolicy *pol = account_policy != NULL ?
-				dict_get(account_policy, box->sms_service) : NULL;
 			Octstr *smsc_id;
-			/* Per-account gates; no-ops unless the account configured them. */
-			if (pol != NULL && pol->sender_re != NULL &&
-			    gw_regex_match_pre(pol->sender_re, msg->sms.sender) == 0) {
-				info(0, "opensmppbox[%s]: submit_sm source <%s> refused by sender-regex.",
-					octstr_get_cstr(box->boxc_id), octstr_get_cstr(msg->sms.sender));
+			long status = account_policy_check_submit(box, msg);
+			if (status != SMPP_ESME_ROK) {
 				resp = smpp_pdu_create(submit_sm_resp, pdu->u.submit_sm.sequence_number);
-				resp->u.submit_sm_resp.command_status = SMPP_ESME_RINVSRCADR;
+				resp->u.submit_sm_resp.command_status = status;
 				msg_destroy(msg);
 				break;
-			}
-			if (pol != NULL && pol->load != NULL) {
-				if (load_get(pol->load, 0) >= (double) pol->submit_throughput) {
-					resp = smpp_pdu_create(submit_sm_resp, pdu->u.submit_sm.sequence_number);
-					resp->u.submit_sm_resp.command_status = SMPP_ESME_RTHROTTLED;
-					msg_destroy(msg);
-					break;
-				}
-				load_increase(pol->load);
 			}
 			smsc_id = boxc_route_msg_to_smsc(box, msg);
 			check_multipart(box, msg, &msg_to_send, &msg2, &parts_list);
@@ -2510,9 +2576,28 @@ static void account_policy_destroy_item(void *x)
 		return;
 	if (p->sender_re != NULL)
 		gw_regex_destroy(p->sender_re);
-	if (p->load != NULL)
-		load_destroy(p->load);
+	mutex_destroy(p->lock);
 	gw_free(p);
+}
+
+/*
+ * Read an optional limit from an smpp-login group. Absent means unlimited
+ * (returns def); anything present must be a whole number of at least 1, since
+ * a typo or a 0 silently locking an account out is worse than refusing to start.
+ */
+static long account_policy_limit(CfgGroup *grp, const char *field, Octstr *system_id, long def)
+{
+	Octstr *raw;
+	long value;
+
+	if ((raw = cfg_get(grp, octstr_imm(field))) == NULL)
+		return def;
+	octstr_strip_blanks(raw);
+	if (octstr_parse_long(&value, raw, 0, 10) != octstr_len(raw) || value < 1)
+		panic(0, "opensmppbox: %s for system-id <%s> must be a whole number of at least 1, got <%s>.",
+			field, octstr_get_cstr(system_id), octstr_get_cstr(raw));
+	octstr_destroy(raw);
+	return value;
 }
 
 /* Load the optional smpp-login groups into account_policy, keyed by system-id. */
@@ -2536,9 +2621,9 @@ static void init_account_policy(Cfg *cfg)
 		}
 		p = gw_malloc(sizeof(*p));
 		p->sender_re = NULL;
-		p->max_binds = -1;
-		p->submit_throughput = 0;
-		p->load = NULL;
+		p->lock = mutex_create();
+		p->window = 0;
+		p->window_count = 0;
 
 		regex = cfg_get(grp, octstr_imm("sender-regex"));
 		if (regex != NULL) {
@@ -2548,15 +2633,8 @@ static void init_account_policy(Cfg *cfg)
 					octstr_get_cstr(system_id));
 			octstr_destroy(regex);
 		}
-		if (cfg_get_integer(&p->max_binds, grp, octstr_imm("max-binds")) == -1)
-			p->max_binds = -1;
-		if (cfg_get_integer(&p->submit_throughput, grp,
-				octstr_imm("submit-throughput")) == -1)
-			p->submit_throughput = 0;
-		if (p->submit_throughput > 0) {
-			p->load = load_create();
-			load_add_interval(p->load, 1);
-		}
+		p->max_binds = account_policy_limit(grp, "max-binds", system_id, -1);
+		p->submit_throughput = account_policy_limit(grp, "submit-throughput", system_id, 0);
 
 		if (dict_put_once(account_policy, system_id, p) == 0) {
 			error(0, "opensmppbox: duplicate smpp-login for system-id <%s>, ignored.",
@@ -2814,6 +2892,8 @@ int main(int argc, char **argv)
 	heartbeat_stop(ALL_HEARTBEATS);
 	dlr_shutdown();
 	destroy_smsc_routes();
+	dict_destroy(account_policy);
+	account_policy = NULL;
 	counter_destroy(catenated_sms_counter);
 	counter_destroy(boxid);
 
