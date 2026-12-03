@@ -401,18 +401,8 @@ int check_login(Boxc *boxc, Octstr *system_id, Octstr *password, Octstr *system_
 	return 0;
 valid_login:
 	/*
-	 * Identify the account the same way the session itself will be labelled a
-	 * moment from now, so that a second bind displaces only its own earlier
-	 * session.
-	 *
-	 * This used to compare the incoming system_type against the stored
-	 * boxc_id, which is wrong in both configurations. By default boxc_id is
-	 * the system_type - free text that is routinely "SMPP" or "VMS" for every
-	 * account on the box - so one customer rebinding tore down another
-	 * customer's live session. With use-systemid-as-smsboxid set, boxc_id is
-	 * the system_id instead, so the comparison put two different fields
-	 * against each other and matched only by coincidence, leaving duplicate
-	 * binds to accumulate unnoticed.
+	 * The label (boxc_id) this session will carry a moment from now: the
+	 * system_id with use-systemid-as-smsboxid set, otherwise the system_type.
 	 */
 	this_id = systemidisboxcid ? system_id : system_type;
 
@@ -448,10 +438,22 @@ valid_login:
 		return 1;
 	}
 
-	/* No ceiling configured: keep the existing one-live-session-per-type rule. */
+	/*
+	 * No ceiling configured: one live session per account and bind type, so a
+	 * second bind displaces only the same account's earlier session.
+	 *
+	 * The account is the system_id (sms_service). Matching on boxc_id alone
+	 * is not enough: by default boxc_id is the system_type - free text that
+	 * is routinely "SMPP" or "VMS" for every account on the box - so one
+	 * customer binding tore down another customer's live session. The
+	 * boxc_id must match as well, so a duplicate is never wider than before.
+	 */
 	for (box = 0; box < gwlist_len(all_boxes); box++) {
 		thisbox = (Boxc *)gwlist_get(all_boxes, box);
-		if (thisbox->boxc_id != NULL &&
+		if (thisbox != boxc &&
+		    thisbox->sms_service != NULL &&
+		    octstr_compare(system_id, thisbox->sms_service) == 0 &&
+		    thisbox->boxc_id != NULL &&
 		    octstr_compare(this_id, thisbox->boxc_id) == 0 &&
 		    (thisbox->login_type == SMPP_LOGIN_TRANSCEIVER || (thisbox->login_type == login_type))) {
 			debug("bb.sms.smpp", 0, "opensmppbox[%s]: Multiple login: disconnect.",
