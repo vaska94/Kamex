@@ -912,6 +912,56 @@ smpp-logins = /etc/opensmppbox/clients
 	use this feature and set it to true.
       </para>
     </sect2>
+    <sect2>
+      <title>per-account policy (smpp-login groups)</title>
+
+      <para>
+        Beyond the credentials in the smpp-logins file, a deployment may set
+        optional per-account limits with one <literal>group = smpp-login</literal>
+        per account, matched to the login by its <literal>system-id</literal>.
+        Every field is optional, and an account with no such group - or a box
+        with none at all - is unrestricted, exactly as before.
+      </para>
+
+      <para>
+        <programlisting>
+group = smpp-login
+system-id = acme
+sender-regex = ^(ACME|2[0-9]{4})$
+max-binds = 2
+submit-throughput = 20
+        </programlisting>
+      </para>
+
+      <itemizedlist>
+        <listitem><para>
+          <literal>sender-regex</literal> - a POSIX extended regular expression
+          the <literal>source_addr</literal> of each submit_sm and data_sm must
+          match. A message whose source does not match, including one with an
+          empty source, is rejected with <literal>ESME_RINVSRCADR</literal>.
+        </para></listitem>
+        <listitem><para>
+          <literal>max-binds</literal> - the number of simultaneous sessions the
+          account may hold, counting transmitter, receiver and transceiver
+          binds alike. A bind beyond the ceiling is refused with
+          <literal>ESME_RBINDFAIL</literal> rather than displacing an existing
+          session. Without this field the default one-session-per-type
+          behaviour is unchanged.
+        </para></listitem>
+        <listitem><para>
+          <literal>submit-throughput</literal> - the maximum submit_sm and
+          data_sm per second for the account, across all its sessions.
+          Submissions beyond the rate within the same second are rejected with
+          <literal>ESME_RTHROTTLED</literal>.
+        </para></listitem>
+      </itemizedlist>
+
+      <para>
+        <literal>max-binds</literal> and <literal>submit-throughput</literal>
+        must be whole numbers of at least 1, and an invalid value or
+        <literal>sender-regex</literal> stops the box at startup.
+      </para>
+    </sect2>
 		<sect2>
 			<title>Routing of outbound messages</title>
 

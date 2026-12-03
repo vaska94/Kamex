@@ -90,3 +90,10 @@ MULTI_GROUP(smsc-route,
 	OCTSTR(shortcode)
 	OCTSTR(receiver-shortcode)
 )
+
+MULTI_GROUP(smpp-login,
+	OCTSTR(system-id)
+	OCTSTR(sender-regex)
+	OCTSTR(max-binds)
+	OCTSTR(submit-throughput)
+)
