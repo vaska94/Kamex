@@ -1011,19 +1011,23 @@ static SMPP_PDU *msg_to_pdu(SMPP *smpp, Msg *msg)
 
     /*
      * set the data coding scheme (DCS) field
-     * check if we have a forced value for this from the smsc-group.
-     * Note: if message class is set, then we _must_ force alt_dcs otherwise
-     * dcs has reserved values (e.g. mclass=2, dcs=0x11). We check MWI flag
-     * first here, because MWI and MCLASS can not be set at the same time and
-     * function fields_to_dcs check MWI first, so we have no need to force alt_dcs
-     * if MWI is set.
+     * check if we have a forced value for this from the message or the smsc-group.
+     * If a message class is set and alt-dcs was not given explicitly, keep the
+     * historical behaviour and use the alternative form (0xFX). An explicit
+     * alt-dcs = false (smsc-group) or alt-dcs=0 (sendsms) now selects the
+     * general form (0x1X), which some operators require for flash messages
+     * (class 0 -> 0x10 for GSM 7-bit). 0x10-0x13 are valid GSM 03.38 values.
+     * MWI and MCLASS can not be set at the same time and fields_to_dcs checks
+     * MWI first, so MWI messages are not affected.
      */
-    if (msg->sms.mwi == MWI_UNDEF && msg->sms.mclass != MC_UNDEF)
-        pdu->u.submit_sm.data_coding = fields_to_dcs(msg, 1); /* force alt_dcs */
-    else
-        pdu->u.submit_sm.data_coding = fields_to_dcs(msg,
-            (msg->sms.alt_dcs != SMS_PARAM_UNDEFINED ?
-             msg->sms.alt_dcs : smpp->conn->alt_dcs));
+    {
+        int alt_dcs = (msg->sms.alt_dcs != SMS_PARAM_UNDEFINED ?
+                       msg->sms.alt_dcs : smpp->conn->alt_dcs);
+        if (msg->sms.mwi == MWI_UNDEF && msg->sms.mclass != MC_UNDEF &&
+            alt_dcs == SMS_PARAM_UNDEFINED)
+            alt_dcs = 1;
+        pdu->u.submit_sm.data_coding = fields_to_dcs(msg, alt_dcs);
+    }
 
     /* set protocol id */
     if (msg->sms.pid != SMS_PARAM_UNDEFINED)
