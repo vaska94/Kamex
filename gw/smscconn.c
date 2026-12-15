@@ -314,7 +314,9 @@ SMSCConn *smscconn_create(CfgGroup *grp, int start_as_stopped)
     GET_OPTIONAL_VAL(conn->unified_prefix, "unified-prefix");
     GET_OPTIONAL_VAL(conn->our_host, "our-host");
     GET_OPTIONAL_VAL(conn->log_file, "log-file");
-    cfg_get_bool(&conn->alt_dcs, grp, octstr_imm("alt-dcs"));
+    /* keep "not set" apart from an explicit "alt-dcs = false" (see smsc_smpp.c) */
+    if (cfg_get_bool(&conn->alt_dcs, grp, octstr_imm("alt-dcs")) == -1)
+        conn->alt_dcs = SMS_PARAM_UNDEFINED;
 
     GET_OPTIONAL_VAL(allowed_smsc_id_regex, "allowed-smsc-id-regex");
     if (allowed_smsc_id_regex != NULL) 
