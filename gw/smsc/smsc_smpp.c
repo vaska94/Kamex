@@ -69,6 +69,7 @@
        either) */
 /* XXX numbering plans and type of number: check spec */
 
+#include <pthread.h>
 #include "gwlib/gwlib.h"
 #include "msg.h"
 #include "smpp_pdu.h"
@@ -1496,6 +1497,108 @@ static int error_from_network_error_code(Octstr *network_error_code)
 }
 
 
+/*
+ * DLR retry.
+ * The provider may send the delivery report on a different bind than the one that sent the
+ * message, and a fast failure report can arrive before that bind has processed submit_sm_resp
+ * and stored the DLR entry (dlr_add). Instead of dropping such a report, retry the lookup from
+ * a separate thread after 1, 3 and 10 seconds; the bind's reader thread is never blocked.
+ * The found report is passed up with conn = NULL (bb_smscconn_receive supports it), so the
+ * retry does not depend on the bind still existing after a reload.
+ */
+typedef struct {
+    Octstr *dlr_id, *msgid, *dst, *respstr, *network_err, *username, *conn_id;
+    int dlrstat;
+    time_t first;
+    int tries;
+} DlrRetry;
+
+static List *dlr_retry_list = NULL;
+static pthread_once_t dlr_retry_once = PTHREAD_ONCE_INIT;
+static const int dlr_retry_delays[] = { 1, 3, 10 };
+#define DLR_RETRY_TRIES 3
+#define DLR_RETRY_MAX_QUEUE 200000
+
+static void dlr_retry_destroy(DlrRetry *r)
+{
+    octstr_destroy(r->dlr_id); octstr_destroy(r->msgid); octstr_destroy(r->dst);
+    octstr_destroy(r->respstr); octstr_destroy(r->network_err); octstr_destroy(r->username);
+    octstr_destroy(r->conn_id);
+    gw_free(r);
+}
+
+static void dlr_retry_thread(void *arg)
+{
+    DlrRetry *r;
+    Msg *dlrmsg;
+    double wait;
+
+    while ((r = gwlist_consume(dlr_retry_list)) != NULL) {
+        wait = difftime(r->first + dlr_retry_delays[r->tries], time(NULL));
+        if (wait > 0)
+            gwthread_sleep(wait);
+        dlrmsg = dlr_find(r->dlr_id, r->msgid, r->dst, r->dlrstat, 0);
+        if (dlrmsg != NULL) {
+            info(0, "SMPP[%s]: DLR found on retry %d (%lds after arrival) id<%s> type<%d>",
+                 octstr_get_cstr(r->conn_id), r->tries + 1, (long) difftime(time(NULL), r->first),
+                 octstr_get_cstr(r->msgid), r->dlrstat);
+            dlrmsg->sms.msgdata = octstr_duplicate(r->respstr);
+            dlrmsg->sms.sms_type = report_mo;
+            dlrmsg->sms.account = octstr_duplicate(r->username);
+            if (r->network_err != NULL) {
+                if (dlrmsg->sms.meta_data == NULL)
+                    dlrmsg->sms.meta_data = octstr_create("");
+                meta_data_set_value(dlrmsg->sms.meta_data, "smpp", octstr_imm("dlr_err"), r->network_err, 1);
+            }
+            bb_smscconn_receive(NULL, dlrmsg);
+            dlr_retry_destroy(r);
+        } else if (++r->tries < DLR_RETRY_TRIES) {
+            gwlist_produce(dlr_retry_list, r);
+        } else {
+            error(0, "SMPP[%s]: got DLR but could not find message or was not interested "
+                     "in it id<%s> dst<%s>, type<%d>",
+                  octstr_get_cstr(r->conn_id), octstr_get_cstr(r->msgid),
+                  octstr_get_cstr(r->dst), r->dlrstat);
+            dlr_retry_destroy(r);
+        }
+    }
+}
+
+static void dlr_retry_init(void)
+{
+    dlr_retry_list = gwlist_create();
+    gwlist_add_producer(dlr_retry_list);
+    if (gwthread_create(dlr_retry_thread, NULL) == -1)
+        error(0, "SMPP: could not start the DLR retry thread");
+}
+
+/* Returns 1 if the report was queued for a later lookup. */
+static int dlr_retry_add(SMPP *smpp, Octstr *msgid, Octstr *dst, int dlrstat, Octstr *respstr, Octstr *network_err)
+{
+    DlrRetry *r;
+
+    if (msgid == NULL || octstr_len(msgid) == 0 || dlrstat < 0)
+        return 0;
+    pthread_once(&dlr_retry_once, dlr_retry_init);
+    if (gwlist_len(dlr_retry_list) >= DLR_RETRY_MAX_QUEUE)
+        return 0;
+    r = gw_malloc(sizeof(*r));
+    r->dlr_id = octstr_duplicate(smpp->conn->dlr_id);
+    r->conn_id = octstr_duplicate(smpp->conn->id);
+    r->msgid = octstr_duplicate(msgid);
+    r->dst = octstr_duplicate(dst);
+    r->respstr = octstr_duplicate(respstr);
+    r->network_err = network_err ? octstr_duplicate(network_err) : NULL;
+    r->username = octstr_duplicate(smpp->username);
+    r->dlrstat = dlrstat;
+    r->first = time(NULL);
+    r->tries = 0;
+    gwlist_produce(dlr_retry_list, r);
+    debug("bb.sms.smpp", 0, "SMPP[%s]: DLR not found yet, queued for retry id<%s> type<%d>",
+          octstr_get_cstr(smpp->conn->id), octstr_get_cstr(msgid), dlrstat);
+    return 1;
+}
+
 static Msg *handle_dlr(SMPP *smpp, Octstr *destination_addr, Octstr *short_message, Octstr *message_payload, Octstr *receipted_message_id, long message_state, Octstr *network_error_code)
 {
     Msg *dlrmsg = NULL;
@@ -1708,7 +1811,7 @@ static Msg *handle_dlr(SMPP *smpp, Octstr *destination_addr, Octstr *short_messa
             }
             meta_data_set_value(dlrmsg->sms.meta_data, "smpp", octstr_imm("dlr_err"), network_err, 1);
         }
-    } else {
+    } else if (!dlr_retry_add(smpp, tmp, destination_addr, dlrstat, respstr, network_err)) {
         error(0,"SMPP[%s]: got DLR but could not find message or was not interested "
                 "in it id<%s> dst<%s>, type<%d>",
                 octstr_get_cstr(smpp->conn->id), octstr_get_cstr(tmp),
