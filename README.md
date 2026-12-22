@@ -244,6 +244,12 @@ sha256sum gw/.libs/bearerbox gw/.libs/smsbox gwlib/.libs/libgwlib.so
 
 Kamex powers [SENDER.GE](https://sender.ge) in production. If your company runs it too, email me at [shapeless@pm.me](mailto:shapeless@pm.me) and I'll be happy to feature you on [kamex.dev](https://kamex.dev).
 
+## Commercial Support
+
+Kamex is free and open source, and it always will be. There is no paid edition and no locked features.
+
+If you need help running it, I offer commercial support: installation, migration from Kannel, SMSC integration, troubleshooting and custom development. Support with an SLA is available, with terms agreed to fit your setup. Contact details are in the section above.
+
 ## Contributing
 
 1. Fork the repository
