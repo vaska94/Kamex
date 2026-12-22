@@ -270,7 +270,16 @@ static Octstr *extract_msgdata_part_by_coding(Msg *msg, Octstr *split_chars,
     Octstr *temp = NULL, *temp_utf;
 
     if (msg->sms.coding == DC_8BIT || msg->sms.coding == DC_UCS2) {
-        /* nothing to do here, just call the original extract_msgdata_part */
+        /*
+         * Never split a UTF-16 surrogate pair (e.g. an emoji) between two
+         * parts: if the last unit that fits is a high surrogate, leave it
+         * for the next part.
+         */
+        if (msg->sms.coding == DC_UCS2 && max_part_len > 2 &&
+            max_part_len < octstr_len(msg->sms.msgdata) &&
+            (octstr_get_char(msg->sms.msgdata, max_part_len - 2) & 0xFC) == 0xD8)
+            max_part_len -= 2;
+        /* nothing else to do here, just call the original extract_msgdata_part */
         return extract_msgdata_part(msg->sms.msgdata, split_chars, max_part_len);
     }
 
