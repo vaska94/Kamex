@@ -2,7 +2,7 @@
 
 All notable changes to Kamex (formerly Kannel) will be documented in this file.
 
-## [Unreleased]
+## [1.9.10] - 2026-12-22
 
 ### Changed
 - **An explicit `alt-dcs` is now honoured for messages with a class** (#9).
