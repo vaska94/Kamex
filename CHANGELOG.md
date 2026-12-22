@@ -2,6 +2,27 @@
 
 All notable changes to Kamex (formerly Kannel) will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **An explicit `alt-dcs` is now honoured for messages with a class** (#9).
+  A message class always forced the `0xFX` data coding, so `alt-dcs = false` in
+  an SMPP `smsc` group, or `alt-dcs=0` in sendsms, was ignored and flash could
+  not be sent as `0x10`, which some operators require. With neither set, sendsms
+  output is unchanged.
+
+  **This also affects opensmppbox without any configuration:** a client's
+  `data_coding` of `0x10`-`0x17` is now passed on as sent, where it used to be
+  rewritten to `0xF0`-`0xF7`. `alt-dcs = true` on the smsc group does not
+  override it. Contributed by @vzert.
+
+### Fixed
+- **Emoji could be cut in half between the parts of a long message** (#10).
+  UCS-2 text was split at the byte limit without regard for surrogate pairs, so
+  handsets showed a broken character and some SMSCs dropped the part. The pair
+  now moves whole to the next part, which can occasionally add one part to a
+  message. Contributed by @vzert.
+
 ## [1.9.9] - 2026-12-03
 
 ### Added
