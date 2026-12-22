@@ -240,6 +240,10 @@ make
 sha256sum gw/.libs/bearerbox gw/.libs/smsbox gwlib/.libs/libgwlib.so
 ```
 
+## Using Kamex in Production?
+
+Kamex powers [SENDER.GE](https://sender.ge) in production. If your company runs it too, email me at [shapeless@pm.me](mailto:shapeless@pm.me) and I'll be happy to feature you on [kamex.dev](https://kamex.dev).
+
 ## Contributing
 
 1. Fork the repository
