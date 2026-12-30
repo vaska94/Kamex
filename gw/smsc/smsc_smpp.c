@@ -1583,14 +1583,21 @@ static void dlr_fill(SMPP *smpp, Msg *dlrmsg, Octstr *respstr, Octstr *network_e
 }
 
 
-/* give up on a report: log it as lost and free it */
+/*
+ * Give up on a report: log it as lost and free it. There is no access-log entry
+ * if the PDU could not be converted to a message.
+ */
 static void dlr_retry_fail(SMPP *smpp, DlrRetry *r)
 {
+    if (r == NULL)
+        return;
+
     error(0, "SMPP[%s]: got DLR but could not find message or was not interested "
              "in it id<%s> dst<%s>, type<%d>",
           octstr_get_cstr(smpp->conn->id), octstr_get_cstr(r->msgid),
           octstr_get_cstr(r->dst), r->dlrstat);
-    bb_alog_sms(smpp->conn, r->failed, "FAILED Receive DLR");
+    if (r->failed != NULL)
+        bb_alog_sms(smpp->conn, r->failed, "FAILED Receive DLR");
     dlr_retry_destroy(r);
 }
 
@@ -2031,7 +2038,7 @@ static int handle_pdu(SMPP *smpp, Connection *conn, SMPP_PDU *pdu,
                      /* no DLR will be passed, but we write an access-log entry */
                      msg = data_sm_to_msg(smpp, pdu, &reason);
                      if (msg == NULL || reason != SMPP_ESME_ROK) {
-                         dlr_retry_destroy(retry);
+                         dlr_retry_fail(smpp, retry);
                          resp->u.data_sm_resp.command_status = reason;
                          break;
                      }
@@ -2122,7 +2129,7 @@ static int handle_pdu(SMPP *smpp, Connection *conn, SMPP_PDU *pdu,
                     /* no DLR will be passed, but we write an access-log entry */
                     msg = pdu_to_msg(smpp, pdu, &reason);
                     if (msg == NULL) {
-                        dlr_retry_destroy(retry);
+                        dlr_retry_fail(smpp, retry);
                         resp->u.deliver_sm_resp.command_status = reason;
                         break;
                     }
