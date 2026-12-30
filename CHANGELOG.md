@@ -2,6 +2,22 @@
 
 All notable changes to Kamex (formerly Kannel) will be documented in this file.
 
+## [1.9.11] - 2026-12-30
+
+### Fixed
+- **A delivery report could be lost if it arrived before its message was
+  stored** (#11). Some providers spread reports over all binds of an account, so
+  a fast failure report can arrive on another bind before the sending bind has
+  processed `submit_sm_resp`. It was dropped with `DLR ... not found`. SMPP binds
+  now keep such a report and repeat the lookup 1, 3 and 10 seconds after it
+  arrived, and once more at shutdown. Contributed by @vzert.
+
+  Two things look different in the logs: the `not found` warning and the
+  `could not find message` error for a report that never matches come about 10
+  seconds late, after the last lookup, and so does its `FAILED Receive DLR` line
+  in the access log. Reports with a malformed address are still answered with an
+  error and logged at once.
+
 ## [1.9.10] - 2026-12-22
 
 ### Changed
