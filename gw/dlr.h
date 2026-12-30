@@ -106,6 +106,14 @@ void dlr_add(const Octstr *smsc, const Octstr *ts, Msg *msg, int use_dst);
  */
 Msg* dlr_find(const Octstr *smsc, const Octstr *ts, const Octstr *dst, int type, int use_dst);
 
+/*
+ * Same as dlr_find(), but tells the two reasons for a NULL result apart:
+ * *missing is set to 1 if the storage has no such entry, and to 0 if there is
+ * one but this report type was not requested. A missing entry is not logged as
+ * a warning, the caller is expected to report it.
+ */
+Msg* dlr_find_missing(const Octstr *smsc, const Octstr *ts, const Octstr *dst, int type, int use_dst, int *missing);
+
 /* return the number of DLR messages in the current waiting queue */
 long dlr_messages(void);
 

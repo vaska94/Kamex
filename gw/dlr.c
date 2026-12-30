@@ -384,11 +384,19 @@ void dlr_add(const Octstr *smsc, const Octstr *ts, Msg *msg, int use_dst)
  */
 Msg *dlr_find(const Octstr *smsc, const Octstr *ts, const Octstr *dst, int typ, int use_dst)
 {
+    return dlr_find_missing(smsc, ts, dst, typ, use_dst, NULL);
+}
+
+Msg *dlr_find_missing(const Octstr *smsc, const Octstr *ts, const Octstr *dst, int typ, int use_dst, int *missing)
+{
     Msg	*msg = NULL;
     struct dlr_entry *dlr = NULL;
     Octstr *dst_min = NULL;
     Octstr *dlr_mask;
-    
+
+    if (missing != NULL)
+        *missing = 0;
+
     if(octstr_len(smsc) == 0) {
 	warning(0, "DLR[%s]: Can't find a dlr without smsc-id", dlr_type());
         return NULL;
@@ -410,9 +418,13 @@ Msg *dlr_find(const Octstr *smsc, const Octstr *ts, const Octstr *dst, int typ, 
 
     dlr = handles->dlr_get(smsc, ts, dst_min);
     if (dlr == NULL)  {
-        warning(0, "DLR[%s]: DLR from SMSC<%s> for DST<%s> with ts<%s> not found.",
-                dlr_type(), octstr_get_cstr(smsc), octstr_get_cstr(dst),
-                octstr_get_cstr(ts));
+        if (missing != NULL)
+            *missing = 1;
+        else
+            warning(0, "DLR[%s]: DLR from SMSC<%s> for DST<%s> with ts<%s> not found.",
+                    dlr_type(), octstr_get_cstr(smsc), octstr_get_cstr(dst),
+                    octstr_get_cstr(ts));
+        octstr_destroy(dst_min);
         return NULL;
     }
 
